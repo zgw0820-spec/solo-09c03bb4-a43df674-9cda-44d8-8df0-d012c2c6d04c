@@ -63,6 +63,14 @@ class Mount:
             self.groups["default"] = self.view.next_offset
         return self.groups["default"]
 
+    def group_offsets(self):
+        """Every consumer group's unread offset for this partition.
+
+        The compaction bound is the earliest of *all* of them, so a second
+        group that lags behind is never silently compacted away.
+        """
+        return dict(self.groups)
+
 
 class Store:
     def __init__(self, data_dir):
@@ -93,17 +101,23 @@ class Store:
         return path
 
     def mount_from_path(self, path, original_name, mount_id=None):
-        """Parse *path* and atomically publish a mount.
+        """Parse and atomically publish a mount.
 
-        Parsing happens on a detached view first; the registry only changes
+        The segment is first copied to its durable mount location and only
+        then parsed, so the published view always owns a real source file.
+        (Parsing a temporary upload and then deleting it would leave the
+        mount's mmap on an unlinked file, and later compaction could not
+        reopen it to copy untouched batches.)  The registry only changes
         once parsing (fatal or clean) has produced a complete object.
         """
-        view = SegmentView(path=path).parse()
         with self._lock:
             mount_id = mount_id or "m-%s" % uuid.uuid4().hex[:10]
             published = os.path.join(self.mount_dir, mount_id + ".log")
             if os.path.abspath(path) != os.path.abspath(published):
-                shutil.copyfile(path, published)
+                tmp = published + ".tmp-%s" % uuid.uuid4().hex[:8]
+                shutil.copyfile(path, tmp)
+                os.replace(tmp, published)
+            view = SegmentView(path=published).parse()
             mount = Mount(mount_id, published, original_name, view)
             mount.default_group()
             old = self._mounts.get(mount_id)
@@ -158,6 +172,12 @@ class Store:
         with self._lock:
             return mount.groups.get(group_id, mount.default_group())
 
+    def partition_offsets(self, mount):
+        """Unread offset of every group on *mount* (default group included)."""
+        with self._lock:
+            mount.default_group()
+            return sorted(mount.groups.values())
+
     # ------------------------------------------------------------------
     def create_compaction_job(self, mount_id, group_id):
         with self._lock:
@@ -169,16 +189,22 @@ class Store:
                     "segment has a fatal parse error (%s); refusing to "
                     "compact" % mount.view.fatal["reason"])
             offset = self.get_group_offset(mount, group_id)
+            # The plan/export boundary is the earliest unread offset over
+            # *all* consumer groups of the partition, not only the group
+            # that happens to trigger this job.
+            offsets = self.partition_offsets(mount)
             job_id = "j-%s" % uuid.uuid4().hex[:12]
             job = Job(job_id, mount_id, group_id, offset)
             self._jobs[job_id] = job
-            self._run_job(job, mount, offset)
+            self._run_job(job, mount, offset, offsets)
             return job
 
-    def _run_job(self, job, mount, earliest_unread):
+    def _run_job(self, job, mount, earliest_unread, group_offsets=None):
         try:
             view = mount.view  # parsing is read-only; state stays unchanged
-            plan = plan_compaction(view, earliest_unread)
+            plan = plan_compaction(view, earliest_unread,
+                                   group_offsets=group_offsets)
+            job.upper_bound = plan.upper_bound
             job.plan = plan.to_dict()
             out_path = os.path.join(self.job_dir, job.id + ".log")
             stats = plan.write_export(out_path)

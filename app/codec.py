@@ -23,6 +23,7 @@ layout used by Kafka log segments:
 import gzip
 import io
 import struct
+import zlib
 
 from .crc32c import crc32c
 
@@ -36,6 +37,10 @@ COMPRESSION_NONE = 0
 COMPRESSION_GZIP = 2
 SUPPORTED_COMPRESSION = (COMPRESSION_NONE, COMPRESSION_GZIP)
 MAX_BATCH_BYTES = 8 * 1024 * 1024
+# A gzip payload may legally expand, but never beyond the batch size limit.
+# Enforcing the cap *while* inflating keeps a zip-bomb from allocating
+# unbounded memory.
+MAX_DECOMPRESSED_BYTES = MAX_BATCH_BYTES
 
 ATTR_COMPRESSION_MASK = 0x07
 ATTR_TIMESTAMP_TYPE_MASK = 0x08
@@ -95,6 +100,9 @@ def decode_varint(buf, pos: int, signed: bool = True):
             break
         shift += 7
         if shift > 63:
+            # A Kafka varint never needs more than 10 bytes; stopping here
+            # also keeps a hostile stream from growing an unbounded Python
+            # integer.
             raise CodecError("varint too long")
     if signed:
         result = decode_zigzag(result)
@@ -153,62 +161,120 @@ def iter_records(payload, base_offset: int, base_timestamp: int,
     """Stream records one at a time without retaining the whole batch.
 
     Used during recovery validation so peak memory stays bounded by the
-    size of a single record rather than the whole segment.
+    size of a single record rather than the whole segment.  Every field is
+    parsed against a *record-local* bound (the declared record length), so
+    a corrupt length can never make a field silently read into the next
+    record.  Structural problems raise :class:`CodecError`; callers turn
+    that into a fatal segment error instead of leaking an exception.
     """
+    total = len(payload)
+    view = memoryview(payload)
     pos = 0
-    for _ in range(count):
-        length, pos = decode_varint(payload, pos)
-        if length < 0 or pos + length > len(payload):
-            raise CodecError("record length exceeds batch payload")
+    previous_offset = None
+    for index in range(count):
+        rec_start = pos
+        try:
+            length, pos = decode_varint(payload, pos)
+        except CodecError as exc:
+            raise CodecError("record %d at byte %d: %s"
+                             % (index, rec_start, exc))
+        if length < 0:
+            raise CodecError("record %d at byte %d: negative record "
+                             "length %d" % (index, rec_start, length))
         end = pos + length
-        attributes = payload[pos]
-        p = pos + 1
-        ts_delta, p = decode_varint(payload, p)
-        off_delta, p = decode_varint(payload, p)
-        key_len, p = decode_varint(payload, p)
+        if end > total:
+            raise CodecError(
+                "record %d at byte %d: declared %d bytes but only %d "
+                "remain in the batch payload"
+                % (index, pos, length, total - pos))
+        body = view[pos:end]
+        body_len = len(body)
+
+        def _read_varint(p, label):
+            if p >= body_len:
+                raise CodecError(
+                    "record %d: truncated %s at byte %d"
+                    % (index, label, rec_start + p))
+            try:
+                return decode_varint(body, p)
+            except CodecError as exc:
+                raise CodecError("record %d: bad %s: %s"
+                                 % (index, label, exc))
+
+        if body_len < 1:
+            raise CodecError("record %d at byte %d: empty record body"
+                             % (index, pos))
+        attributes = body[0]
+        p = 1
+        ts_delta, p = _read_varint(p, "timestamp delta")
+        off_delta, p = _read_varint(p, "offset delta")
+        key_len, p = _read_varint(p, "key length")
         if key_len == -1:
             key = None
-        elif key_len < 0 or p + key_len > end:
-            raise CodecError("invalid record key length")
+        elif key_len < 0 or p + key_len > body_len:
+            raise CodecError(
+                "record %d: key length %d exceeds record boundary"
+                % (index, key_len))
         else:
-            key = bytes(payload[p:p + key_len])
+            key = bytes(body[p:p + key_len])
             p += key_len
-        val_len, p = decode_varint(payload, p)
+        val_len, p = _read_varint(p, "value length")
         if val_len == -1:
             value = None
-        elif val_len < 0 or p + val_len > end:
-            raise CodecError("invalid record value length")
+        elif val_len < 0 or p + val_len > body_len:
+            raise CodecError(
+                "record %d: value length %d exceeds record boundary"
+                % (index, val_len))
         else:
-            value = bytes(payload[p:p + val_len])
+            value = bytes(body[p:p + val_len])
             p += val_len
-        header_count, p = decode_varint(payload, p)
+        header_count, p = _read_varint(p, "header count")
         if header_count < 0:
-            raise CodecError("invalid record header count")
+            raise CodecError("record %d: negative header count %d"
+                             % (index, header_count))
         headers = []
-        for _h in range(header_count):
-            hk_len, p = decode_varint(payload, p)
-            if hk_len < 0 or p + hk_len > end:
-                raise CodecError("invalid header key length")
-            hkey = bytes(payload[p:p + hk_len]).decode("utf-8")
+        for hidx in range(header_count):
+            hk_len, p = _read_varint(p, "header key length")
+            if hk_len < 0 or p + hk_len > body_len:
+                raise CodecError(
+                    "record %d header %d: key length %d exceeds record "
+                    "boundary" % (index, hidx, hk_len))
+            raw_key = bytes(body[p:p + hk_len])
             p += hk_len
-            hv_len, p = decode_varint(payload, p)
+            try:
+                hkey = raw_key.decode("utf-8")
+            except UnicodeDecodeError:
+                raise CodecError(
+                    "record %d header %d: key is not valid UTF-8"
+                    % (index, hidx))
+            hv_len, p = _read_varint(p, "header value length")
             if hv_len == -1:
                 hvalue = None
-            elif hv_len < 0 or p + hv_len > end:
-                raise CodecError("invalid header value length")
+            elif hv_len < 0 or p + hv_len > body_len:
+                raise CodecError(
+                    "record %d header %d: value length %d exceeds record "
+                    "boundary" % (index, hidx, hv_len))
             else:
-                hvalue = bytes(payload[p:p + hv_len])
+                hvalue = bytes(body[p:p + hv_len])
                 p += hv_len
             headers.append((hkey, hvalue))
-        if p != end:
-            raise CodecError("record has %d trailing bytes" % (end - p))
+        if p != body_len:
+            raise CodecError("record %d has %d trailing byte(s) before "
+                             "its declared end"
+                             % (index, body_len - p))
         pos = end
-        yield Record(base_offset + off_delta,
+        offset = base_offset + off_delta
+        if previous_offset is not None and offset <= previous_offset:
+            raise CodecError(
+                "record %d: offset %d does not increase after %d"
+                % (index, offset, previous_offset))
+        previous_offset = offset
+        yield Record(offset,
                      base_timestamp + ts_delta, key, value,
                      headers, attributes)
-    if pos != len(payload):
+    if pos != total:
         raise CodecError("batch payload has %d trailing bytes"
-                         % (len(payload) - pos))
+                         % (total - pos))
 
 
 def decode_records(payload, base_offset: int, base_timestamp: int,
@@ -329,28 +395,47 @@ class Batch:
         return bytes(self._buf[self.file_start + HEADER_SIZE:
                                self.file_end])
 
-    def decompressed_payload(self):
-        payload = self.payload_bytes()
+    def payload_view(self):
+        """Zero-copy view of the (compressed) payload."""
+        return memoryview(self._buf)[self.file_start + HEADER_SIZE:
+                                     self.file_end]
+
+    def decompressed_view(self):
+        """Zero-copy view of the uncompressed record payload.
+
+        Plain batches return a view straight into the mmap; gzip batches
+        are inflated with a hard output cap (see
+        :func:`_gunzip_limited`).
+        """
         if self.compression == COMPRESSION_GZIP:
             try:
-                return gzip.decompress(payload)
+                return _gunzip_limited(self.payload_bytes(),
+                                       MAX_DECOMPRESSED_BYTES)
+            except CodecError:
+                raise
             except Exception as exc:
-                # gzip/zlib surface corruption as OSError, EOFError or
-                # zlib.error; normalize all of them to a CodecError.
                 raise CodecError("gzip decompression failed: %s" % exc)
-        return payload
+        return self.payload_view()
+
+    def decompressed_payload(self):
+        return bytes(self.decompressed_view())
 
     def records(self):
         if self._records is None:
-            payload = self.decompressed_payload()
-            self._records = list(iter_records(
-                payload, self.base_offset, self.base_timestamp,
-                self.records_count))
+            payload = self.decompressed_view()
+            try:
+                records = list(iter_records(
+                    payload, self.base_offset, self.base_timestamp,
+                    self.records_count))
+            finally:
+                if isinstance(payload, memoryview):
+                    payload.release()
+            self._records = records
         return self._records
 
     def iter_records_streaming(self):
         """Yield records without caching them (recovery/validation path)."""
-        payload = self.decompressed_payload()
+        payload = self.decompressed_view()
         return iter_records(payload, self.base_offset,
                             self.base_timestamp, self.records_count)
 
@@ -363,6 +448,40 @@ _HEADER_PREFIX = struct.Struct(">qii")      # baseOffset, length, leaderEpoch
 _HEADER_TAIL = struct.Struct(">h i q q q h i i")
 # attributes(h), lastOffsetDelta(i), baseTimestamp(q), maxTimestamp(q),
 # producerId(q), producerEpoch(h), baseSequence(i), recordsCount(i)
+
+
+def _gunzip_limited(payload, limit):
+    """Inflate gzip *payload*, refusing to produce more than *limit* bytes.
+
+    ``gzip.decompress`` is unbounded: a small compressed batch can expand to
+    gigabytes and exhaust the process.  Streaming through ``zlib`` lets us
+    stop as soon as the output cap is crossed, so peak memory stays around
+    ``limit`` even for a hostile segment.
+    """
+    data = bytes(payload)
+    out = bytearray()
+    d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    chunk = 64 * 1024
+    pos = 0
+    try:
+        while pos < len(data) and not d.eof:
+            piece = d.decompress(data[pos:pos + chunk], limit - len(out) + 1)
+            out += piece
+            if len(out) > limit:
+                raise CodecError(
+                    "gzip decompression failed: output exceeds %d byte "
+                    "limit" % limit)
+            pos += chunk
+        out += d.flush()
+    except zlib.error as exc:
+        raise CodecError("gzip decompression failed: %s" % exc)
+    if len(out) > limit:
+        raise CodecError(
+            "gzip decompression failed: output exceeds %d byte limit"
+            % limit)
+    if not d.eof:
+        raise CodecError("gzip decompression failed: truncated gzip stream")
+    return bytes(out)
 
 
 def _pack_header_fields(*, base_offset, length, leader_epoch, magic, crc,
@@ -403,9 +522,11 @@ def read_batch(buf, start: int) -> Batch:
 def expected_crc(raw) -> int:
     """CRC32C of a serialized batch, computed over bytes 21..end.
 
-    Accepts a bytes-like object (including memoryview / mmap slices).
+    Accepts bytes or a memoryview; passing a view of the mmap avoids a
+    per-batch copy of the whole batch.
     """
-    return crc32c(raw[21:])
+    return crc32c(raw[21:] if isinstance(raw, bytes) else
+                  memoryview(raw)[21:])
 
 
 def make_control_record(marker_type: int, coordinator_epoch: int =0,

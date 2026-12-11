@@ -467,9 +467,11 @@ function renderPlan(p) {
       <div class="stat"><div class="n mono">${p.upper_bound}</div><div class="l">压实上界（取较小值）</div></div>
       <div class="stat"><div class="n">${p.dropped_key_records} / ${p.removed_tombstones}</div><div class="l">删除键记录 / 其中墓碑</div></div>
     </div>
-    ${p.bound_reasons.length ? `<div class="warn-box" style="margin-top:10px">
-      上界被跨界 / 未决事务压低：<ul style="margin:6px 0 0 18px">
-      ${p.bound_reasons.map(r => `<li>生产者 ${r.producer_id} ep${r.producer_epoch}
+    ${(p.bound_details || p.bound_reasons).length ? `<div class="warn-box" style="margin-top:10px">
+      上界被消费组 / 跨界批 / 未决事务压低：<ul style="margin:6px 0 0 18px">
+      ${(p.bound_details || p.bound_reasons).map(r => r.batch_index !== undefined
+        ? `<li>批 ${r.batch_index}（偏移 ${r.base_offset}–${r.last_offset}）— ${esc(r.reason)}</li>`
+        : `<li>生产者 ${r.producer_id} ep${r.producer_epoch}
         （${esc(r.state)}）首偏移 ${r.first_offset} — ${esc(r.reason)}</li>`).join("")}
       </ul></div>` : ""}
     <div class="table-wrap" style="margin-top:10px"><table>

@@ -16,7 +16,8 @@ from .samples import generate_all
 from .store import Store, MAX_UPLOAD_BYTES
 from .compaction import plan_compaction
 from .segment import SegmentView
-from .codec import control_marker, CONTROL_COMMIT, CONTROL_ABORT
+from .codec import (control_marker, CONTROL_COMMIT, CONTROL_ABORT,
+                    CodecError)
 
 DATA_DIR = os.environ.get("WORKBENCH_DATA", "/data")
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "web")
@@ -71,6 +72,20 @@ def record_to_dict(rec, is_control=False):
             {"key": k, "value_b64": _b64(v), "value_text": _preview(v)}
             for k, v in rec.headers
         ],
+        "attributes": rec.attributes,
+    }
+
+
+def kv_batch_to_dict(rec):
+    """Compact row for the key/value view (no record headers payload)."""
+    return {
+        "offset": rec.offset,
+        "timestamp": rec.timestamp,
+        "key_b64": _b64(rec.key),
+        "key_text": _preview(rec.key),
+        "value_b64": _b64(rec.value),
+        "value_text": _preview(rec.value),
+        "tombstone": rec.value is None,
         "attributes": rec.attributes,
     }
 
@@ -141,16 +156,36 @@ def parse_multipart(body, content_type):
     for part in parts:
         if not part or part in (b"--", b"--\r\n"):
             continue
-        part = part.strip(b"\r\n")
+        # Only the CRLF that belongs to the MIME envelope may be removed.
+        # A blanket strip()/strip(b"\r\n") would also eat CR/LF bytes that
+        # are part of a perfectly valid uploaded .log payload.
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        elif part.startswith(b"\n"):
+            part = part[1:]
+        # Strip the trailing CRLF separator that precedes the next boundary,
+        # but only that exact terminator (never content bytes).
+        if part.endswith(b"\r\n"):
+            part = part[:-2]
+        elif part.endswith(b"\n"):
+            part = part[:-1]
+        elif part == b"--":
+            continue
         header_end = part.find(b"\r\n\r\n")
         if header_end < 0:
-            continue
+            header_end = part.find(b"\n\n")
+            if header_end < 0:
+                continue
+            body_start = header_end + 2
+        else:
+            body_start = header_end + 4
         headers = part[:header_end].decode("latin1")
-        content = part[header_end + 4:]
+        content = part[body_start:]
         if "filename=" not in headers:
             continue
         filename = headers.split("filename=", 1)[1].split("\r\n", 1)[0]
-        filename = filename.strip('"')
+        filename = filename.split("\n", 1)[0]
+        filename = filename.strip().strip('"')
         return filename, content
     raise ValueError("no file part in multipart body")
 
@@ -299,10 +334,14 @@ class Handler(BaseHTTPRequestHandler):
                 "truncated": len(view.batches) > limit,
             })
         if sub == "kv":
-            return self.json_response({
-                "committed": [record_to_dict(r)
-                              for r in view.committed_kv()],
-            })
+            try:
+                committed = [kv_batch_to_dict(r)
+                             for r in view.iter_committed_kv()]
+            except CodecError as exc:
+                return self.error_response(
+                    HTTPStatus.CONFLICT,
+                    "segment batch could not be decoded: %s" % exc)
+            return self.json_response({"committed": committed})
         if sub == "transactions":
             return self.json_response({
                 "transactions": [t.to_dict()
@@ -317,7 +356,11 @@ class Handler(BaseHTTPRequestHandler):
                     HTTPStatus.CONFLICT,
                     "segment has fatal parse error",
                     fatal=view.fatal)
-            plan = plan_compaction(view, offset)
+            # The bound must honour every consumer group of the
+            # partition, not just the group that requested the plan.
+            plan = plan_compaction(
+                view, offset,
+                group_offsets=self.server.store.partition_offsets(mount))
             return self.json_response(plan.to_dict())
         raise KeyError(sub)
 

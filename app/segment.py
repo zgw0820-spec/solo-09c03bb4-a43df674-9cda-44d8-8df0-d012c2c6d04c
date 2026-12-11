@@ -14,6 +14,7 @@ from .codec import (Batch, CodecError, HEADER_SIZE, LENGTH_DELTA,
                     MAX_BATCH_BYTES,
                     SUPPORTED_COMPRESSION, CONTROL_ABORT, CONTROL_COMMIT,
                     control_marker)
+from .dedup import build_survivor_index as _build_survivor_index
 
 # Fatal error reasons (parsing stops, process stays alive, state untouched).
 REASON_TRUNCATED = "TRUNCATED_TAIL"
@@ -24,6 +25,9 @@ REASON_BAD_LENGTH = "BAD_BATCH_LENGTH"
 REASON_UNSUPPORTED_COMPRESSION = "UNSUPPORTED_COMPRESSION"
 REASON_BATCH_TOO_LARGE = "BATCH_TOO_LARGE"
 REASON_OFFSET_REGRESSION = "OFFSET_REGRESSION"
+REASON_OFFSET_OVERLAP = "BATCH_OFFSET_OVERLAP"
+REASON_BAD_OFFSET = "INVALID_OFFSET_RANGE"
+REASON_BAD_PRODUCER = "INVALID_PRODUCER_ID"
 REASON_BAD_RECORD = "MALFORMED_RECORD"
 REASON_NULL_KEY = "NULL_KEY_FORBIDDEN"
 REASON_BAD_CONTROL = "MALFORMED_CONTROL_BATCH"
@@ -168,7 +172,6 @@ class SegmentView:
                                position=batch.file_start,
                                offset=batch.base_offset,
                                batch_index=index)
-
     def _validate_control(self, batch, records, index):
         if batch.records_count != 1 or len(records) != 1:
             raise SegmentError(
@@ -291,7 +294,8 @@ class SegmentView:
                         position=pos, offset=batch.base_offset,
                         batch_index=index)
 
-                if codec.expected_crc(buf[pos:pos + total]) != batch.crc:
+                if codec.expected_crc(memoryview(buf)[pos:pos + total]) != \
+                        batch.crc:
                     raise SegmentError(
                         REASON_CRC,
                         "stored CRC32C 0x%08x does not match computed value"
@@ -299,16 +303,23 @@ class SegmentView:
                         position=pos, offset=batch.base_offset,
                         batch_index=index)
 
-                if self.batches and batch.base_offset <= \
-                        self.batches[-1].base_offset:
+                if batch.base_offset < 0:
                     raise SegmentError(
-                        REASON_OFFSET_REGRESSION,
-                        "batch base offset %d is not greater than previous "
-                        "base offset %d"
-                        % (batch.base_offset,
-                           self.batches[-1].base_offset),
+                        REASON_BAD_OFFSET,
+                        "batch base offset %d is negative"
+                        % batch.base_offset,
                         position=pos, offset=batch.base_offset,
                         batch_index=index)
+                if self.batches:
+                    previous_last = self.batches[-1].last_offset
+                    if batch.base_offset <= previous_last:
+                        raise SegmentError(
+                            REASON_OFFSET_REGRESSION,
+                            "batch base offset %d is not greater than "
+                            "previous last offset %d"
+                            % (batch.base_offset, previous_last),
+                            position=pos, offset=batch.base_offset,
+                            batch_index=index)
                 if batch.last_offset_delta < 0:
                     raise SegmentError(
                         REASON_OFFSET_REGRESSION,
@@ -316,41 +327,91 @@ class SegmentView:
                         % batch.last_offset_delta,
                         position=pos, offset=batch.base_offset,
                         batch_index=index)
+                pid, epoch = batch.producer_id, batch.producer_epoch
+                if batch.is_control or batch.is_transactional:
+                    # Control/transactional batches are correlated by
+                    # (producer id, epoch); both must be real values.
+                    if pid < 0 or epoch < 0:
+                        raise SegmentError(
+                            REASON_BAD_PRODUCER,
+                            "control/transactional batch has negative "
+                            "producer id %d or epoch %d" % (pid, epoch),
+                            position=pos, offset=batch.base_offset,
+                            batch_index=index)
+                elif (pid < 0 or epoch < 0) and \
+                        not (pid == codec.NO_PRODUCER_ID and
+                             epoch == codec.NO_PRODUCER_EPOCH):
+                    raise SegmentError(
+                        REASON_BAD_PRODUCER,
+                        "batch producer id %d / epoch %d must both be "
+                        "negative only when unset (-1/-1)" % (pid, epoch),
+                        position=pos, offset=batch.base_offset,
+                        batch_index=index)
 
                 # Stream records for validation one at a time and never
                 # retain them: the only persisted per-batch state is the
                 # lightweight header view, keeping peak memory bounded.
-                record_iter = self._stream_records(batch, index)
                 count = 0
                 first_record = None
-                for rec in record_iter:
-                    if first_record is None:
-                        first_record = rec
-                    count += 1
-                    if not batch.is_control:
-                        if rec.offset < batch.base_offset or \
-                                rec.offset > batch.last_offset:
-                            raise SegmentError(
-                                REASON_OFFSET_REGRESSION,
-                                "record offset %d outside batch range "
-                                "[%d, %d]" % (rec.offset,
-                                              batch.base_offset,
-                                              batch.last_offset),
-                                position=pos, offset=batch.base_offset,
-                                batch_index=index)
-                        if rec.key is None or len(rec.key) == 0:
-                            raise SegmentError(
-                                REASON_NULL_KEY,
-                                "record at offset %d has a null/empty "
-                                "key; the workbench requires non-empty "
-                                "keys" % rec.offset,
-                                position=pos, offset=rec.offset,
-                                batch_index=index)
+                last_record = None
+                try:
+                    for rec in self._stream_records(batch, index):
+                        if first_record is None:
+                            first_record = rec
+                        last_record = rec
+                        count += 1
+                        if not batch.is_control:
+                            if rec.offset < batch.base_offset or \
+                                    rec.offset > batch.last_offset:
+                                raise SegmentError(
+                                    REASON_OFFSET_REGRESSION,
+                                    "record offset %d outside batch range "
+                                    "[%d, %d]" % (rec.offset,
+                                                  batch.base_offset,
+                                                  batch.last_offset),
+                                    position=pos, offset=batch.base_offset,
+                                    batch_index=index)
+                            if rec.key is None or len(rec.key) == 0:
+                                raise SegmentError(
+                                    REASON_NULL_KEY,
+                                    "record at offset %d has a null/empty "
+                                    "key; the workbench requires non-empty "
+                                    "keys" % rec.offset,
+                                    position=pos, offset=rec.offset,
+                                    batch_index=index)
+                except SegmentError:
+                    raise
+                except CodecError as exc:
+                    # Any codec-level failure while walking a batch is a
+                    # fatal segment error, never an uncaught 500.
+                    reason = (REASON_BAD_GZIP
+                              if "gzip decompression failed" in str(exc)
+                              else REASON_BAD_RECORD)
+                    raise SegmentError(reason, str(exc),
+                                       position=pos,
+                                       offset=batch.base_offset,
+                                       batch_index=index)
                 if count != batch.records_count:
                     raise SegmentError(
                         REASON_BAD_RECORD,
                         "declared %d records but decoded %d"
                         % (batch.records_count, count),
+                        position=pos, offset=batch.base_offset,
+                        batch_index=index)
+                if not batch.is_control and last_record is not None and \
+                        last_record.offset != batch.last_offset:
+                    raise SegmentError(
+                        REASON_BAD_OFFSET,
+                        "lastOffsetDelta %d puts the batch end at %d but "
+                        "the last record is at %d"
+                        % (batch.last_offset_delta, batch.last_offset,
+                           last_record.offset),
+                        position=pos, offset=batch.base_offset,
+                        batch_index=index)
+                if not batch.is_control and count == 0 and \
+                        batch.records_count != 0:
+                    raise SegmentError(
+                        REASON_BAD_RECORD, "batch declares records",
                         position=pos, offset=batch.base_offset,
                         batch_index=index)
                 if batch.is_control:
@@ -409,15 +470,25 @@ class SegmentView:
         return [w["reason"] for w in self.warnings
                 if w["batch_index"] == index]
 
+    def iter_committed_kv(self):
+        """Yield the latest visible record per key, in offset order.
+
+        Streaming form of :meth:`committed_kv`: the survivor index is a
+        compact bitmap and each batch's records are released as soon as
+        they have been checked, so the caller never materialises the whole
+        key/value view at once.
+        """
+        visible = [b for b in self.batches if self.is_batch_visible(b)]
+        index = _build_survivor_index(visible, drop_tombstoned=False)
+        for batch in visible:
+            for rec in batch.records():
+                if rec.offset in index:
+                    yield rec
+            batch.release_records()
+
     def committed_kv(self):
         """Latest visible record per key (tombstones included)."""
-        latest = {}
-        for batch in self.batches:
-            if not self.is_batch_visible(batch):
-                continue
-            for rec in batch.records():
-                latest[rec.key] = rec
-        return sorted(latest.values(), key=lambda r: r.offset)
+        return list(self.iter_committed_kv())
 
     def iter_records(self):
         for batch in self.batches:

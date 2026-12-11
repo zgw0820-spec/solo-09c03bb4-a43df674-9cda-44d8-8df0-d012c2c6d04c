@@ -12,7 +12,9 @@
 - 解析是防御式的：遇到损坏批次即停止，并给出**批号、偏移、字节位置和
   机器可读原因**；进程保持存活、已挂载状态不被修改。
 - 提供确定性样本：交错事务/墓碑合法样本，以及坏魔数、CRC32C 失配、越界、
-  位移倒挂、坏控制批、断尾、gzip 损坏等样本。
+  位移倒挂、坏控制批、断尾、gzip 损坏、gzip 解压超限、畸形 varint、记录
+  字段越界/余字节、头部键非 UTF-8、负基偏移、批间重叠、记录偏移不递增、
+  末偏移不符、负 producerId/epoch 等样本。
 
 ## 事务可见性规则
 
@@ -27,9 +29,13 @@
 
 ## 安全压实规则
 
-压实上界 = min（最早消费组待读位移，所有跨界或未决事务的首偏移）。
+压实上界 = min（**分区内所有消费组**的最早待读位移，所有未顶替未决事务、
+跨上界事务以及跨上界批的首偏移）。
 
 - 仅处理**完全位于上界之前**的批次；上界及之后为尾批，原样保留。
+- 跨上界的多记录批（基偏移 < 上界 ≤ 末偏移）整体保留原字节，绝不删减；
+  否则可能丢掉上界之后的未读记录或墓碑。
+- 已被更高 epoch 顶替的未决事务不再钉死上界，其数据按 SUPERSEDED 删除。
 - 上界之前删除作废事务（ABORTED / SUPERSEDED / PENDING 的数据）。
 - 同键只保留**最高偏移的已提交非墓碑**记录；更晚的墓碑会把该键整体删除。
 - 空事务（无存活数据）连同其 `COMMIT` 标记一起删除。
@@ -38,12 +44,23 @@
   仅重算 length、lastOffsetDelta、maxTimestamp 与 CRC32C。
 - 导出文件可再次导入，解析无致命错误且偏移严格递增。
 
+## 防御式解析
+
+- CRC 正确但结构非法的批次同样被拒绝，并以段摘要中的
+  `batch_index` / `offset` / `position` / `message` 报告：记录长度或字段
+  长度越界、畸形 varint、记录内余字节、头部键非 UTF-8、批内记录偏移
+  不递增、`lastOffsetDelta` 与末记录不符、负/非法 producer id 与 epoch、
+  负基偏移、批间偏移重叠。
+- gzip 解压按流式进行并设 8 MiB 硬上限；压缩炸弹被拒绝而不是耗尽内存。
+- 任何坏批都不会以异常逃逸；进程存活，已挂载状态保持不变。
+
 ## 内存与下载保证
 
 - 段文件以 `mmap` 零拷贝持有；批次只保留文件位置（3 个整数），头部字段
-  按需读取，恢复阶段逐条流式校验、不缓存记录。
-- 32 MiB 段（约 10 万个小批次）解析 + 压实的 `tracemalloc` 峰值增量
-  **小于 16 MiB**（见 `tests/test_workbench.py::MemoryTests`）。
+  按需读取，CRC 直接对内存视图计算，恢复阶段逐条流式校验、不缓存记录。
+- 键值去重使用外排排序 + 紧凑位图索引，内存不随键数量线性增长。
+- 32 MiB 段（约 10 万个小批次）解析 + 压实（含正位移去重）+ 键值视图的
+  `tracemalloc` 峰值增量 **小于 16 MiB**（见 `tests/test_workbench.py::MemoryTests`）。
 - 压实作业导出为独立文件；**修改消费组位点或卸载分区都不会中断正在进行
   的下载**。下载支持 HTTP Range（断点续传），按 1 MiB 分块流式传输。
 
@@ -105,7 +122,8 @@ PYTHONPATH=. python -m app.cli compact segment.log compacted.log \
 ```
 app/
   crc32c.py      纯 Python CRC32C（可选 google-crc32c 加速）
-  codec.py       magic v2 批/记录编解码、零拷贝 Batch、gzip
+  codec.py       magic v2 批/记录编解码、零拷贝 Batch、限流 gzip
+  dedup.py       外排去重索引（压实用最新值 / 键值视图）
   segment.py     防御式段解析、校验、事务分析
   compaction.py  压实上界、动作规划、流式安全导出
   samples.py     合法与损坏样本生成器
@@ -113,7 +131,7 @@ app/
   server.py      标准库 HTTP API + 静态网页
   cli.py         命令行 inspect / compact
   web/index.html 单页工作台界面
-tests/           unittest 端到端测试（31 项）
+tests/           unittest 端到端测试
 scripts/         容器入口
 ```
 
@@ -123,6 +141,8 @@ scripts/         容器入口
 python3 -I -m unittest discover -s tests -v
 ```
 
-覆盖：varint/CRC 向量、编解码往返、全部损坏样本原因、事务可见性与低 epoch
-告警、压实上界/删除/去重/空事务/逐字复制、重导入一致性、HTTP 上传与 Range
-下载、卸载不中断下载、32 MiB 内存增幅上限。
+覆盖：varint/CRC 向量、编解码往返、全部损坏样本原因（含 CRC 合法但结构
+非法、gzip 解压超限）、事务可见性与低 epoch 告警、压实上界（多消费组 /
+未顶替未决事务 / 跨上界批与事务）、删除/去重/空事务/逐字复制、重导入一致
+性、上传尾部 CRLF 完整落盘与随后压实、HTTP 上传与 Range 下载、卸载不中断
+下载、32 MiB 段正位移压实与键值视图内存增幅上限。

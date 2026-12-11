@@ -31,9 +31,11 @@ from app.segment import (parse_bytes, SegmentError, REASON_BAD_MAGIC,
                          REASON_CRC, REASON_OUT_OF_BOUNDS,
                          REASON_OFFSET_REGRESSION, REASON_BAD_CONTROL,
                          REASON_TRUNCATED, REASON_BAD_GZIP,
+                         REASON_BAD_RECORD, REASON_BAD_OFFSET,
+                         REASON_BAD_PRODUCER,
                          WARN_LOW_EPOCH)
 from app.compaction import plan_compaction
-from app.server import build_server
+from app.server import build_server, parse_multipart
 
 
 # ---------------------------------------------------------------------------
@@ -201,6 +203,68 @@ class SampleValidationTests(unittest.TestCase):
         self.assertEqual(view.fatal["reason"], "BATCH_TOO_LARGE")
 
 
+
+class MalformedButValidCrcTests(unittest.TestCase):
+    """CRC-valid batches with broken structure must be reported, not crash."""
+
+    def _fatal(self, name, reason):
+        blob = dict((n, b) for n, _t, _d, b in sample_mod.SAMPLES)[name]()
+        view = parse_bytes(blob)
+        fatal = view.fatal
+        self.assertIsNotNone(fatal, name)
+        self.assertEqual(fatal["reason"], reason, name)
+        # Batch number, offset and byte position are all present.
+        self.assertIsNotNone(fatal["batch_index"], name)
+        self.assertIsNotNone(fatal["position"], name)
+        self.assertIn("message", fatal)
+        self.assertNotEqual(fatal["message"], "")
+        return view
+
+    def test_bad_record_varint(self):
+        self._fatal("bad-record-varint", REASON_BAD_RECORD)
+
+    def test_record_field_overflow(self):
+        self._fatal("record-field-overflow", REASON_BAD_RECORD)
+
+    def test_record_trailing_bytes(self):
+        self._fatal("record-trailing-bytes", REASON_BAD_RECORD)
+
+    def test_bad_header_key_utf8(self):
+        self._fatal("bad-header-key", REASON_BAD_RECORD)
+
+    def test_negative_base_offset(self):
+        view = self._fatal("negative-base-offset", REASON_BAD_OFFSET)
+        self.assertEqual(view.fatal["offset"], -5)
+        self.assertEqual(len(view.batches), 1)  # good prefix preserved
+
+    def test_overlapping_batches(self):
+        self._fatal("overlapping-batches", REASON_OFFSET_REGRESSION)
+
+    def test_nonmonotonic_record_offsets(self):
+        self._fatal("nonmonotonic-record-offset", REASON_BAD_RECORD)
+
+    def test_last_offset_mismatch(self):
+        self._fatal("last-offset-mismatch", REASON_BAD_OFFSET)
+
+    def test_negative_producer(self):
+        self._fatal("negative-producer", REASON_BAD_PRODUCER)
+
+    def test_negative_control_epoch(self):
+        self._fatal("negative-control-epoch", REASON_BAD_PRODUCER)
+
+    def test_gzip_bomb_rejected(self):
+        view = self._fatal("gzip-bomb", REASON_BAD_GZIP)
+        self.assertEqual(len(view.batches), 0)
+
+    def test_all_malformed_samples_keep_process_working(self):
+        # Parsing a broken blob must never raise; and a good blob still
+        # parses cleanly afterwards (no global corruption).
+        for name, _t, _d, builder in sample_mod.SAMPLES:
+            parse_bytes(builder())
+        good = parse_bytes(sample_mod.build_good_segment())
+        self.assertIsNone(good.fatal)
+
+
 # ---------------------------------------------------------------------------
 # Compaction semantics
 # ---------------------------------------------------------------------------
@@ -327,6 +391,49 @@ class CompactionTests(unittest.TestCase):
             out = os.path.join(td, "out.log")
             plan.write_export(out)
             self.assertEqual(open(out, "rb").read(), self.good)
+
+    def test_crossing_multi_record_batch_is_kept_whole(self):
+        # Batch 2-3 holds a live update at 2 and a tombstone at 3.  An
+        # unread position of 3 must not let compaction delete the
+        # tombstone at 3 (a consumer still has to observe it).
+        seg = (build_batch([Record(0, 0, b"color", b"a")]) +
+               build_batch([Record(1, 1, b"x", b"1")]) +
+               build_batch([Record(2, 2, b"color", b"b"),
+                            Record(3, 3, b"taste", None)]))
+        view = parse_bytes(seg)
+        plan = plan_compaction(view, 3).build()
+        self.assertEqual(plan.upper_bound, 2)
+        self.assertIn(2, plan.kept_batches)
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "out.log")
+            plan.write_export(out)
+            raw = open(out, "rb").read()
+        batch = view.batches[2]
+        self.assertIn(seg[batch.file_start:batch.file_end], raw)
+        reimported = parse_bytes(raw)
+        kv = {r.key: r.value for r in reimported.committed_kv()}
+        self.assertIn(b"taste", kv)
+        self.assertIsNone(kv[b"taste"])
+
+    def test_superseded_pending_txn_does_not_pin_bound(self):
+        # Producer 9 epoch 0 is left pending, then epoch 1 commits.  The
+        # old pending group is superseded and must not hold the bound.
+        seg = (build_batch([Record(0, 0, b"a", b"1")]) +
+               build_batch([Record(1, 1, b"p", b"v")], producer_id=9,
+                           producer_epoch=0, base_sequence=0,
+                           is_transactional=True) +
+               build_batch([Record(2, 2, b"q", b"v2")], producer_id=9,
+                           producer_epoch=1, base_sequence=0,
+                           is_transactional=True) +
+               build_batch([make_control_record(CONTROL_COMMIT, offset=3,
+                                                timestamp=3)],
+                           producer_id=9, producer_epoch=1,
+                           is_control=True))
+        view = parse_bytes(seg)
+        plan = plan_compaction(view, 4).build()
+        self.assertEqual(plan.upper_bound, 4)
+        # The superseded pending data is dropped, not retained.
+        self.assertIn(1, plan.dropped_batches)
 
 
 # ---------------------------------------------------------------------------
@@ -456,7 +563,7 @@ class ServerTests(unittest.TestCase):
             ("--%s\r\n" % boundary).encode()
             + b'Content-Disposition: form-data; name="file"; '
               b'filename="mylog.log"\r\n'
-            b"Content-Type: application/octet-stream\r\n\r\n"
+              b"Content-Type: application/octet-stream\r\n\r\n"
             + blob + ("\r\n--%s--\r\n" % boundary).encode())
         status, _, raw = self._req(
             "/api/uploads", "POST", body,
@@ -466,25 +573,132 @@ class ServerTests(unittest.TestCase):
         payload = json.loads(raw)
         self.assertEqual(payload["summary"]["batch_count"], 13)
 
+    def test_07_upload_preserves_trailing_crlf_and_compacts(self):
+        # A legal segment that genuinely ends in CRLF bytes must be stored
+        # byte-for-byte; trimming it would corrupt the last batch.
+        blob = sample_mod.build_good_segment()
+        legit = blob + b"\r\n"
+        boundary = "wb-boundary-crlf"
+        body = (
+            ("--%s\r\n" % boundary).encode()
+            + b'Content-Disposition: form-data; name="file"; '
+              b'filename="trailing.log"\r\n'
+              b"Content-Type: application/octet-stream\r\n\r\n"
+            + legit + ("\r\n--%s--\r\n" % boundary).encode())
+        status, _, raw = self._req(
+            "/api/uploads", "POST", body,
+            {"Content-Type": "multipart/form-data; boundary=%s"
+             % boundary})
+        self.assertEqual(status, 201, raw)
+        mid = json.loads(raw)["id"]
+        # Byte-exact on disk (trailing CRLF retained).
+        mount = self.server.store.get_mount(mid)
+        with open(mount.source_path, "rb") as fh:
+            self.assertEqual(fh.read(), legit)
+        # And the trailing CRLF shows up as a graceful truncated tail.
+        self.assertEqual(mount.view.fatal["reason"], REASON_TRUNCATED)
+        self.assertEqual(len(mount.view.batches), 13)
+
+    def test_08_upload_ending_in_crlf_without_tail_is_clean(self):
+        # Extra CRLF is only rejected as a truncated *tail*, never folded
+        # into the previous batch.
+        blob = sample_mod.build_good_segment()
+        legit = blob + b"\r\n"
+        name, content = parse_multipart(
+            b"--B\r\nContent-Disposition: form-data; name=\"file\"; "
+            b"filename=\"t.log\"\r\n\r\n" + legit + b"\r\n--B--\r\n",
+            "multipart/form-data; boundary=B")
+        self.assertEqual(content, legit)
+
+    def test_09_uploaded_segment_can_be_compacted(self):
+        self.test_01_health_samples_and_mount()
+        # The uploaded mount keeps a real, durable source file; compaction
+        # must be able to reopen it to copy untouched batches.
+        blob = sample_mod.build_good_segment()
+        boundary = "wb-boundary-compact"
+        body = (
+            ("--%s\r\n" % boundary).encode()
+            + b'Content-Disposition: form-data; name="file"; '
+              b'filename="compact.log"\r\n\r\n'
+            + blob + ("\r\n--%s--\r\n" % boundary).encode())
+        status, _, raw = self._req(
+            "/api/uploads", "POST", body,
+            {"Content-Type": "multipart/form-data; boundary=%s"
+             % boundary})
+        self.assertEqual(status, 201, raw)
+        mid = json.loads(raw)["id"]
+        status, _, raw = self._req(
+            "/api/mounts/%s/groups/default" % mid, "PUT", {"offset": 14})
+        self.assertEqual(status, 200)
+        status, _, raw = self._req(
+            "/api/mounts/%s/compact" % mid, "POST", {"group": "default"})
+        self.assertEqual(status, 201, raw)
+        job = json.loads(raw)
+        self.assertEqual(job["status"], "DONE", job.get("error"))
+        status, _, raw = self._req(
+            "/api/jobs/%s/download" % job["id"])
+        self.assertEqual(status, 200)
+        reimported = parse_bytes(raw)
+        self.assertIsNone(reimported.fatal, reimported.fatal)
+
+    def test_10_compaction_bound_uses_earliest_of_all_groups(self):
+        self.test_01_health_samples_and_mount()
+        mid = self.mount_id
+        self._req("/api/mounts/%s/groups/fast" % mid, "PUT", {"offset": 14})
+        self._req("/api/mounts/%s/groups/slow" % mid, "PUT", {"offset": 2})
+        status, _, raw = self._req(
+            "/api/mounts/%s/plan?group=fast" % mid)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["upper_bound"], 2)
+        status, _, raw = self._req(
+            "/api/mounts/%s/compact" % mid, "POST", {"group": "fast"})
+        self.assertEqual(status, 201)
+        job = json.loads(raw)
+        self.assertEqual(job["status"], "DONE", job.get("error"))
+        self.assertEqual(job["plan"]["upper_bound"], 2)
+
+    def test_11_bad_upload_reports_batch_details_and_keeps_state(self):
+        for sample, reason in (("bad-record-varint", REASON_BAD_RECORD),
+                               ("gzip-bomb", REASON_BAD_GZIP),
+                               ("negative-producer", REASON_BAD_PRODUCER)):
+            entry = next(s for s in self.server.manifest
+                         if s["name"] == sample)
+            path = os.path.join(self.server.sample_dir, entry["file"])
+            blob = open(path, "rb").read()
+            status, _, raw = self._req(
+                "/api/uploads", "POST", blob,
+                {"Content-Type": "application/octet-stream"})
+            self.assertEqual(status, 201, raw)
+            fatal = json.loads(raw)["summary"]["fatal"]
+            self.assertEqual(fatal["reason"], reason)
+            self.assertIsNotNone(fatal["batch_index"])
+            self.assertIsNotNone(fatal["position"])
+            self.assertTrue(fatal["message"])
+        status, _, _ = self._req("/api/health")
+        self.assertEqual(status, 200)
+
 
 # ---------------------------------------------------------------------------
 # Memory growth on a 32 MiB segment
 # ---------------------------------------------------------------------------
 
 class MemoryTests(unittest.TestCase):
+    def _build_big_segment(self, path):
+        with open(path, "wb") as fh:
+            offset = 0
+            while fh.tell() < 32 * 1024 * 1024:
+                recs = [Record(offset + i, 1000 + offset + i,
+                               b"key-%d" % (offset + i),
+                               b"v" * 200)
+                        for i in range(16)]
+                fh.write(build_batch(recs, base_offset=offset))
+                offset += 16
+
     def test_32mib_segment_memory_growth_under_16mib(self):
         # Build ~32 MiB of small batches (mmap-backed when on disk).
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, "big.log")
-            with open(path, "wb") as fh:
-                offset = 0
-                while fh.tell() < 32 * 1024 * 1024:
-                    recs = [Record(offset + i, 1000 + offset + i,
-                                   b"key-%d" % (offset + i),
-                                   b"v" * 200)
-                            for i in range(16)]
-                    fh.write(build_batch(recs, base_offset=offset))
-                    offset += 16
+            self._build_big_segment(path)
             size = os.path.getsize(path)
             self.assertGreaterEqual(size, 32 * 1024 * 1024)
 
@@ -507,6 +721,34 @@ class MemoryTests(unittest.TestCase):
                         "parse growth %d bytes" % growth)
         self.assertLess(growth_total, 16 * 1024 * 1024,
                         "parse+compact growth %d bytes" % growth_total)
+
+    def test_32mib_positive_offset_compaction_and_kv_memory(self):
+        # Positive unread offset means real dedup work: every record below
+        # the bound is considered and the key index must stay bounded.
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "big.log")
+            self._build_big_segment(path)
+            from app.segment import open_segment
+            view = open_segment(path)
+            try:
+                tracemalloc.start()
+                base = tracemalloc.get_traced_memory()[1]
+                plan = plan_compaction(view, view.next_offset).build()
+                out = os.path.join(td, "out.log")
+                plan.write_export(out)
+                peak = tracemalloc.get_traced_memory()[1]
+                del plan
+                n_kv = sum(1 for _ in view.iter_committed_kv())
+                peak_kv = tracemalloc.get_traced_memory()[1]
+                tracemalloc.stop()
+            finally:
+                view.close()
+        self.assertIsNone(view.fatal)
+        self.assertGreater(n_kv, 0)
+        self.assertLess(peak - base, 16 * 1024 * 1024,
+                        "parse+compact growth %d bytes" % (peak - base))
+        self.assertLess(peak_kv - base, 16 * 1024 * 1024,
+                        "kv view growth %d bytes" % (peak_kv - base))
 
 
 if __name__ == "__main__":
